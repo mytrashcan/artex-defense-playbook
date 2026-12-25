@@ -22,8 +22,12 @@ Ready-to-paste expressions for **Security → WAF → Custom rules** and **Rate 
 ```text
 (lower(http.request.uri) contains "..") or
 (lower(http.request.uri) contains "%2e") or
+(lower(http.request.uri) contains "%2f") or
+(lower(http.request.uri) contains "%5c") or
+(lower(http.request.uri) contains "%00") or
 (lower(http.request.uri) contains "%252e") or
-(lower(http.request.uri) contains "%252f")
+(lower(http.request.uri) contains "%252f") or
+(lower(http.request.uri) contains "%255c")
 ```
 
 ## Rule 3: Rate-Limit Public API Abuse (Rate Limiting Rule)
@@ -40,5 +44,6 @@ not (http.request.uri.path starts_with "/api/auth/")
 - **Expression**:
 ```text
 (http.request.uri.query contains "limit=-") or
-(http.request.uri.query contains "offset=-")
+(http.request.uri.query contains "offset=-") or
+(http.request.uri.query contains "days=-")
 ```

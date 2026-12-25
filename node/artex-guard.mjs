@@ -176,9 +176,10 @@ export class ArtexGuard {
     return this._blockedIps.has(norm);
   }
 
-  blockIp(clientIp, reason) {
+  blockIp(clientIp, reason, { actorIp = null } = {}) {
     const norm = normalizeIp(clientIp);
     if (this._isExempt(norm)) return false;
+    if (actorIp && normalizeIp(actorIp) === norm) return false;
     if (!this._blockedIps.has(norm)) {
       if (this._blockedIps.size >= this.maxBlockedIps) {
         const oldest = this._blockedIps.keys().next().value;

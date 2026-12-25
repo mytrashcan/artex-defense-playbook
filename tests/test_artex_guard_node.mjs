@@ -111,8 +111,11 @@ test('middleware strips X-Powered-By header', () => {
   assert.deepEqual(removed, ['X-Powered-By']);
 });
 
-test('Node rejects hex Content-Length and encoded backslash/NUL traversal', () => {
+test('Node rejects hex Content-Length, encoded backslash/NUL traversal, and self-block', () => {
   assert.throws(() => validateContentLength('0x10'));
   assert.equal(hasTraversalProbe('/files/%5c..%5cetc/passwd'), true);
   assert.equal(hasTraversalProbe('/files/test%00.png'), true);
+  const guard = new ArtexGuard();
+  assert.equal(guard.blockIp('203.0.113.5', 'oops', { actorIp: '203.0.113.5' }), false);
+  assert.equal(guard.isBlocked('203.0.113.5'), false);
 });
