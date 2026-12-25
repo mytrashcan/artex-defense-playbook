@@ -135,8 +135,13 @@ test('Node rejects WAF-evasion charsets, CL+TE smuggling, HPP, and spoofed Host 
 
   assert.equal(hasRequestSmugglingHeaders({ 'Content-Length': '5', 'Transfer-Encoding': 'chunked' }), true);
   assert.equal(hasHppDuplicateKeys('/api/items?id=1&id=2'), true);
+  assert.equal(hasHppDuplicateKeys('id=1&id=2'), true);
   assert.equal(validateHostHeader('api.example.com:443', ['api.example.com']), true);
+  assert.equal(validateHostHeader('[::1]:8080', ['::1']), true);
   assert.equal(validateHostHeader('internal.local', ['api.example.com']), false);
+  assert.equal(validateHostHeader('api.example.com:evil', ['api.example.com']), false);
+  assert.equal(validateHostHeader('api.example.com:99999', ['api.example.com']), false);
+  assert.equal(validateHostHeader('api.example.com:80:443', ['api.example.com']), false);
 
   const guard = new ArtexGuard({ allowedHosts: ['api.example.com'], blockHpp: true });
   assert.equal(
@@ -165,7 +170,18 @@ test('Node rejects WAF-evasion charsets, CL+TE smuggling, HPP, and spoofed Host 
 test('Node detects ARTEX markers, leet-folded UAs, UA rotation, and sets Retry-After', () => {
   assert.equal(hasArtexMarker('/?x=artex_session_1'), true);
   assert.equal(isArtexUserAgent('4.R.T.3.X/1.0'), true);
+  assert.equal(isArtexUserAgent('A-R-T-E-X/1.0'), true);
+  assert.equal(isArtexUserAgent('custom-artex-scanner/1.0'), true);
   assert.equal(isArtexUserAgent('ArtexeAtlasBot/1.0'), false);
+  assert.equal(isArtexUserAgent('SmartExchange/1.0'), false);
+  assert.equal(isArtexUserAgent('ChartExpert/2.0'), false);
+
+  const markerRes = new ArtexGuard().inspectRequest({
+    clientIp: '203.0.113.121',
+    rawPath: '/?x=artex_test_1',
+  });
+  assert.equal(markerRes.statusCode, 404);
+  assert.equal(markerRes.headers, undefined);
 
   const guard = new ArtexGuard({ maxDistinctUasPerIp: 4, banRetryAfterSec: 3600 });
   const ip = '203.0.113.120';

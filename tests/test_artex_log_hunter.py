@@ -79,3 +79,21 @@ def test_benign_lookalike_and_generic_curl_do_not_false_positive():
     by_ip = {r.ip: r for r in analyze_log_lines(lines)}
     assert by_ip["192.0.2.10"].verdict == "LOW"
     assert by_ip["192.0.2.11"].verdict == "LOW"
+
+
+def test_ipv4_mapped_ipv6_merged_and_steady_polling_not_agent_rhythm():
+    t0 = datetime(2026, 12, 25, 14, 0, 0, tzinfo=UTC)
+    lines = [
+        _nginx_line("203.0.113.200", t0, path="/api/ping"),
+        _nginx_line("::ffff:203.0.113.200", t0 + timedelta(seconds=10), path="/api/ping"),
+        _nginx_line("203.0.113.200", t0 + timedelta(seconds=20), path="/api/ping"),
+        _nginx_line("203.0.113.200", t0 + timedelta(seconds=30), path="/api/ping"),
+        _nginx_line("203.0.113.200", t0 + timedelta(seconds=40), path="/api/ping"),
+        _nginx_line("203.0.113.200", t0 + timedelta(seconds=50), path="/api/ping"),
+    ]
+    reports = analyze_log_lines(lines)
+    assert len(reports) == 1
+    assert reports[0].ip == "203.0.113.200"
+    assert reports[0].request_count == 6
+    assert "agent_rhythm" not in reports[0].medium_signals
+    assert reports[0].verdict == "LOW"

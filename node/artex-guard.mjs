@@ -202,12 +202,30 @@ export function validateHostHeader(host, allowedHosts) {
   const raw = String(host).trim().toLowerCase();
   if (!raw || /[\s\r\n/\\@]/.test(raw)) return false;
   let hostname;
+  let portStr = null;
   if (raw.startsWith('[')) {
     const closeIdx = raw.indexOf(']');
     if (closeIdx === -1) return false;
     hostname = raw.slice(1, closeIdx);
+    const rest = raw.slice(closeIdx + 1);
+    if (rest) {
+      if (!rest.startsWith(':')) return false;
+      portStr = rest.slice(1);
+    }
   } else {
-    hostname = raw.split(':', 1)[0];
+    const colonIdx = raw.indexOf(':');
+    if (colonIdx !== -1) {
+      if (raw.indexOf(':', colonIdx + 1) !== -1) return false;
+      hostname = raw.slice(0, colonIdx);
+      portStr = raw.slice(colonIdx + 1);
+    } else {
+      hostname = raw;
+    }
+  }
+  if (portStr !== null) {
+    if (!/^\d+$/.test(portStr)) return false;
+    const portNum = Number.parseInt(portStr, 10);
+    if (portNum < 1 || portNum > 65535) return false;
   }
   const allowSet = new Set(Array.from(allowedHosts, (h) => String(h).trim().toLowerCase()));
   return allowSet.has(hostname);
@@ -217,13 +235,27 @@ export function isArtexUserAgent(ua) {
   if (!ua) return false;
   const low = String(ua).toLowerCase();
   if (BENIGN_UA_SUPPRESSIONS.some((b) => low.includes(b))) return false;
-  const folded = low
-    .replace(/4/g, 'a')
-    .replace(/3/g, 'e')
-    .replace(/1/g, 'i')
-    .replace(/0/g, 'o')
-    .replace(/[^a-z0-9]/g, '');
-  return SUSPICIOUS_UA_TOKENS.some((t) => folded.includes(t));
+  const fold = (s) =>
+    s
+      .replace(/4/g, 'a')
+      .replace(/3/g, 'e')
+      .replace(/1/g, 'i')
+      .replace(/0/g, 'o')
+      .replace(/[^a-z0-9]/g, '');
+  for (const segment of low.split(/[\s/();,]+/)) {
+    if (!segment) continue;
+    const foldedSeg = fold(segment);
+    if (SUSPICIOUS_UA_TOKENS.some((t) => foldedSeg === t || foldedSeg.startsWith(t))) {
+      return true;
+    }
+    for (const sub of segment.split(/[-_]+/)) {
+      const foldedSub = fold(sub);
+      if (SUSPICIOUS_UA_TOKENS.some((t) => foldedSub === t || foldedSub.startsWith(t))) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 export function hasArtexMarker(rawPath) {
@@ -262,8 +294,10 @@ export class IdempotencyGuard {
   release(scopeKey, { complete = true } = {}) {
     if (!scopeKey) return;
     if (complete) {
+      const now = this.now();
+      this._prune(now);
       this._keys.delete(scopeKey);
-      this._keys.set(scopeKey, { expiresAt: this.now() + this.ttlMs, complete: true });
+      this._keys.set(scopeKey, { expiresAt: now + this.ttlMs, complete: true });
     } else {
       this._keys.delete(scopeKey);
     }
@@ -404,7 +438,7 @@ export class ArtexGuard {
 
   recordProbeHit(clientIp, rawPath) {
     const norm = normalizeIp(clientIp);
-    if (this._isExempt(norm)) return false;
+    if (this._isExempt(norm) || this._blockedIps.has(norm)) return false;
     const now = this.now();
     const cutoff = now - this.probeWindowMs;
     this._pruneMap(this._probeHits, cutoff);
@@ -494,12 +528,7 @@ export class ArtexGuard {
 
     if (hasArtexMarker(rawPath)) {
       this.blockIp(clientIp, `ARTEX marker probe (${String(rawPath || '').slice(0, 48)})`);
-      return {
-        allowed: false,
-        statusCode: 404,
-        code: 'not_found',
-        headers: this._retryAfterHeaders(),
-      };
+      return { allowed: false, statusCode: 404, code: 'not_found' };
     }
 
     if (this.isDecoyPath(pathOnly)) {

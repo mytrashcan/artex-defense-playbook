@@ -261,6 +261,7 @@ def test_request_smuggling_cl_te_and_extensions_rejected():
 def test_hpp_duplicate_keys_detected_and_optionally_blocked():
     assert has_hpp_duplicate_keys("/api/items?id=1&id=2")
     assert has_hpp_duplicate_keys("/api/items?ID=1&id=2")
+    assert has_hpp_duplicate_keys("id=1&id=2")  # urlencoded POST body
     assert not has_hpp_duplicate_keys("/api/items?id=1&sort=asc")
 
     guard = ArtexGuard(block_hpp=True)
@@ -271,8 +272,13 @@ def test_hpp_duplicate_keys_detected_and_optionally_blocked():
 def test_host_allowlist_returns_421_on_mismatch():
     allowed = frozenset({"example.com", "api.example.com"})
     assert validate_host_header("example.com:443", allowed)
+    assert validate_host_header("[::1]:8080", frozenset({"::1"}))
     assert not validate_host_header("internal.admin.local", allowed)
     assert not validate_host_header("evil.com@example.com", allowed)
+    assert not validate_host_header("example.com:evil", allowed)
+    assert not validate_host_header("example.com:99999", allowed)
+    assert not validate_host_header("example.com:80:443", allowed)
+    assert not validate_host_header("[::1]:garbage", frozenset({"::1"}))
 
     guard = ArtexGuard(allowed_hosts=allowed)
     d_bad = guard.inspect_request(
@@ -322,11 +328,21 @@ def test_artex_probe_paths_markers_and_xp_header_block_ip():
     assert guard.is_blocked("203.0.113.62")
 
 
+    d_marker = guard.inspect_request(client_ip="203.0.113.63", raw_path="/api/x?m=artex_test_1")
+    assert not d_marker.allowed and d_marker.status_code == 404
+    assert "Retry-After" not in dict(d_marker.headers)
+    assert guard.is_blocked("203.0.113.63")
+
+
 def test_leet_folded_ua_and_benign_suppression():
     assert is_artex_user_agent("4.R.T.3.X/1.0")
+    assert is_artex_user_agent("A-R-T-E-X/1.0")
+    assert is_artex_user_agent("custom-artex-scanner/1.0")
     assert is_artex_user_agent("ScopeWeaver-Scanner/2.0")
     assert is_artex_user_agent("CyberStrikeAI/0.9")
     assert not is_artex_user_agent("ArtexeAtlasBot/1.0 (+https://example.org)")
+    assert not is_artex_user_agent("SmartExchange/1.0")
+    assert not is_artex_user_agent("ChartExpert/2.0")
     assert not is_artex_user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
 
     guard = ArtexGuard()

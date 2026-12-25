@@ -267,7 +267,7 @@ def validate_host_header(
     host: str | None,
     allowed_hosts: set[str] | frozenset[str] | None,
 ) -> bool:
-    """Validate Host header (stripping optional port) against an explicit allowlist."""
+    """Validate Host header (stripping and validating optional port) against an explicit allowlist."""
     if not allowed_hosts:
         return True
     if not host:
@@ -275,12 +275,29 @@ def validate_host_header(
     raw = host.strip().lower()
     if not raw or any(ch in raw for ch in (" ", "\t", "\r", "\n", "/", "\\", "@")):
         return False
+    port_str: str | None = None
     if raw.startswith("["):
         if "]" not in raw:
             return False
-        hostname = raw[1 : raw.index("]")]
+        close_idx = raw.index("]")
+        hostname = raw[1:close_idx]
+        rest = raw[close_idx + 1 :]
+        if rest:
+            if not rest.startswith(":"):
+                return False
+            port_str = rest[1:]
+    elif raw.count(":") > 1:
+        return False
+    elif ":" in raw:
+        hostname, port_str = raw.split(":", 1)
     else:
-        hostname = raw.split(":", 1)[0]
+        hostname = raw
+    if port_str is not None:
+        if not port_str.isdigit():
+            return False
+        port_num = int(port_str)
+        if port_num < 1 or port_num > 65535:
+            return False
     normalized_allowed = {h.strip().lower() for h in allowed_hosts}
     return hostname in normalized_allowed
 
@@ -288,6 +305,9 @@ def validate_host_header(
 def is_artex_user_agent(ua: str | None) -> bool:
     """Return True if a User-Agent matches known autonomous frameworks after leet-folding.
 
+    Splits on token boundaries to avoid false positives on benign words such as
+    ``SmartExchange`` or ``ChartExpert``, while still catching leet-folded names
+    like ``4.R.T.3.X/1.0``, ``A-R-T-E-X/1.0``, and ``custom-artex-scanner/1.0``.
     Suppresses known benign lookalikes (e.g. ``ArtexeAtlasBot``).
     """
     if not ua:
@@ -295,8 +315,17 @@ def is_artex_user_agent(ua: str | None) -> bool:
     low = ua.lower()
     if any(b in low for b in _BENIGN_UA_SUPPRESSIONS):
         return False
-    folded = re.sub(r"[^a-z0-9]", "", low.translate(_LEET_TABLE))
-    return any(tok in folded for tok in _SUSPICIOUS_UA_TOKENS)
+    for segment in re.split(r"[\s/();,]+", low):
+        if not segment:
+            continue
+        folded_seg = re.sub(r"[^a-z0-9]", "", segment.translate(_LEET_TABLE))
+        if any(folded_seg == tok or folded_seg.startswith(tok) for tok in _SUSPICIOUS_UA_TOKENS):
+            return True
+        for sub in re.split(r"[-_]+", segment):
+            folded_sub = re.sub(r"[^a-z0-9]", "", sub.translate(_LEET_TABLE))
+            if any(folded_sub == tok or folded_sub.startswith(tok) for tok in _SUSPICIOUS_UA_TOKENS):
+                return True
+    return False
 
 
 def has_artex_marker(raw_path: str) -> bool:
@@ -352,6 +381,7 @@ class IdempotencyGuard:
         now = self._clock()
         with self._lock:
             if complete:
+                self._prune(now)
                 self._keys[scope_key] = (now + self._ttl_sec, True)
                 self._keys.move_to_end(scope_key)
             else:
@@ -614,6 +644,8 @@ class ArtexGuard:
         now = self._clock()
         cutoff = now - self._probe_window_sec
         with self._lock:
+            if norm in self._blocked_ips:
+                return False
             self._prune_hit_map(self._probe_hits, cutoff)
             bucket = [t for t in self._probe_hits[norm] if t > cutoff]
             bucket.append(now)
@@ -748,13 +780,7 @@ class ArtexGuard:
 
         if has_artex_marker(raw_path):
             self.block_ip(client_ip, f"ARTEX marker probe ({raw_path[:48]})")
-            return GuardDecision(
-                False,
-                404,
-                "not_found",
-                "Not found",
-                headers=self._retry_after_headers(),
-            )
+            return GuardDecision(False, 404, "not_found", "Not found")
 
         if self.is_decoy_path(path_only):
             self.block_ip(client_ip, f"Decoy {method} probe ({path_only[:48]})")

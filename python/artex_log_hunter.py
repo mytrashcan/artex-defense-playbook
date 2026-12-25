@@ -22,6 +22,7 @@ from python.artex_guard import (
     has_hpp_duplicate_keys,
     has_traversal_probe,
     is_artex_user_agent,
+    normalize_ip,
 )
 
 _COMBINED_LOG_RE = re.compile(
@@ -169,8 +170,9 @@ def _has_agent_rhythm(events: list[LogEvent]) -> bool:
                 bursts += 1
                 in_burst = True
         elif PAUSE_MIN_SEC <= gap <= PAUSE_MAX_SEC:
-            pauses += 1
-            in_burst = False
+            if in_burst:
+                pauses += 1
+                in_burst = False
         else:
             in_burst = False
     return bursts >= MIN_BURSTS and pauses >= MIN_PAUSES
@@ -194,7 +196,7 @@ def analyze_log_lines(lines: list[str]) -> list[IpReport]:
     events = parse_log_lines(lines)
     by_ip: dict[str, list[LogEvent]] = defaultdict(list)
     for ev in events:
-        by_ip[ev.ip].append(ev)
+        by_ip[normalize_ip(ev.ip)].append(ev)
 
     reports: list[IpReport] = []
     for ip, evs in by_ip.items():

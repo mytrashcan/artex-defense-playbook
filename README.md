@@ -61,7 +61,7 @@ artex-defense-playbook/
 │   └── SKILL.md                   # Drop-in skill for AI coding agents (Antigravity, Claude Code, Cursor)
 ├── tests/
 │   ├── test_artex_guard.py        # Benign pytest suite (38 tests)
-│   ├── test_artex_log_hunter.py   # Log triage pytest suite (5 tests)
+│   ├── test_artex_log_hunter.py   # Log triage pytest suite (6 tests)
 │   └── test_artex_guard_node.mjs  # Built-in node --test suite (12 tests)
 ├── .github/workflows/ci.yml       # GitHub Actions CI (ruff + pytest + node --test)
 └── pyproject.toml                 # Zero-config pytest discovery
@@ -148,7 +148,7 @@ python -m python.artex_log_hunter /var/log/nginx/access.log --json
 ### 4. Run Self-Verification Tests Locally
 
 ```bash
-# Python tests (43 tests — works out of the box via pyproject.toml)
+# Python tests (44 tests — works out of the box via pyproject.toml)
 pytest -v
 
 # Node.js tests (12 tests — Node 18+)
