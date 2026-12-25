@@ -2,22 +2,26 @@
 
 [![CI](https://github.com/mytrashcan/artex-defense-playbook/actions/workflows/ci.yml/badge.svg)](https://github.com/mytrashcan/artex-defense-playbook/actions/workflows/ci.yml)
 
-**Practical defense-in-depth patterns, drop-in middlewares, edge rules, and self-verification tests against ARTEX-class autonomous AI security agents and automated app-layer abuse.**
+**Source-grounded defense-in-depth patterns, zero-dependency middlewares, edge WAF rules, multi-family log triage, and self-verification tests against `BaaRai/ARTEX` and other autonomous AI security agents.**
 
-> **한국어 요약**: 자율형 AI 보안 에이전트(ARTEX 계열)의 고속 정찰·적응형 익스플로잇·앱 레이어 DoS 패턴에 대응하기 위한 **실전 방어 코드(Python/Node/Nginx/Cloudflare WAF)**, **PR 보안 체크리스트**, **자가 검증 테스트 스위트**, **AI 에이전트용 `SKILL.md`** 모음집입니다.
+> **한국어 요약**: **`BaaRai/ARTEX` 실제 소스코드**, **`ferlosec/haveibeenartexed`**, **`tracebit-com/turingpot`** 분석을 기반으로, 자율형 AI 보안 에이전트의 정찰·WAF 우회·동기화 레이스·IDOR 자동 리플레이·앱 레이어 DoS를 방어하는 **실전 코드(Python/Node/Nginx/Cloudflare WAF)**, **로그 헌팅 CLI**, **PR 체크리스트**, **AI 에이전트용 `SKILL.md`** 모음집입니다.
 
 ---
 
-## Why Autonomous Agents Are Different
+## Source-to-Defense Matrix (`BaaRai/ARTEX` → Countermeasures)
 
-Traditional scanners fire static wordlists and stop on generic HTTP errors. **Autonomous offensive agents** (ARTEX-class LLM/tool-loop systems) operate in closed feedback loops:
+See [docs/ARTEX_CODEBASE_ANALYSIS.md](docs/ARTEX_CODEBASE_ANALYSIS.md) for the complete technical breakdown.
 
-| Dimension | Traditional Bot / Scanner | ARTEX-Class Autonomous Agent |
+| ARTEX / Blue-Team Source Module | Attack / Operational Behavior | Defense Implemented Here |
 |---|---|---|
-| **Recon** | Static path brute-force | Adaptive probing of `.env`, `.git/`, `/actuator/`, backup files, and API schemas based on response headers & error text |
-| **Payload Chaining** | Single-shot signatures | Reads stack traces, banners, and validation messages to mutate payloads (e.g., double-encoded traversal `%252e%252e`, SQLite `LIMIT -1`, FTS5 operator bombs) |
-| **Resource Exhaustion** | Simple HTTP flood | Surgical app-layer DoS: negative `Content-Length` (`rfile.read(-1)` OOM), unbounded search terms, long-lived SSE/WebSocket slot starvation, attacker-induced OOM on defender IP maps |
-| **Evasion** | Fixed IP / User-Agent | Rotates headers, mixes IPv4/IPv6 canonical forms, probes both `GET`/`HEAD`/`POST` |
+| `wire/waf_evasion.go` | 16 deterministic WAF differential variants (`IBM037`/`IBM500`/`UTF-16BE`/`UTF-16LE` charsets, quoted/extra `Content-Type` params, chunked extensions, HPP duplicate keys) | `validate_content_type` / `validateContentType` (`415`), `has_request_smuggling_headers` (`400`), `has_hpp_duplicate_keys` (`400`), Nginx/Cloudflare rules |
+| `wire/race.go` | Synchronized `last_byte_h1` & `h2_single_packet` bursts (2–32 concurrent requests, up to 25 rounds) | Atomic `IdempotencyGuard` (Python & Node) + Nginx `http2_max_concurrent_streams 16;` |
+| `agent/passive_signals.go` | Extracts banners, error signatures, and `candidate_vhosts`; probes spoofed `Host:` headers / `desync_probe` | Strict `Host` allowlist (`421` in app, `444` at Nginx `default_server`), CL+TE drop, banner/error suppression |
+| `agent/auth_matrix.go` | Automated IDOR/BOLA replay across `anon` + 3 accounts; halts immediately on `egress.RateLimited()` | Server-side object authorization checklist + `429`/`Retry-After` & WAF challenge signaling |
+| `egress/backoff.go`, `egress/checkpoint.go`, `traffic/target_ban.go` | Halts raw HTTP retries on `Cf-Mitigated: challenge` / `X-Amzn-Waf-Action: challenge` / `X-Vercel-Mitigated`; enters up to 24h host ban cooldown on `Retry-After >= 120s` across `>= 2` routes | `Retry-After: 3600` attached to `429`/`403` ban responses (Python, Node, Nginx) + Cloudflare Managed Challenge rules |
+| `skills/api-recon`, `Dockerfile.worker`, `wordlists/api.txt` | Static JS bundle/source-map harvesting, client-side auth stubbing, `ffuf` discovery (`/openapi.json`, `/swagger.json`, `/graphiql`, `/debug/pprof`) | Block `.map` / API docs / debug routes at edge, gate admin SPA chunks server-side, generic `400` validation errors |
+| `traffic/decoy_evidence.go`, `traffic/llm_honeypot.go`, `turingpot` | BFS linked-route check from `/`; flags naive LLM honeypots via latency-vs-size correlation, prompt boilerplate, and inconsistent JSON | Clean canary design guide (constant fast latency, deterministic state, no boilerplate, IP/JA4 logging) |
+| `ferlosec/haveibeenartexed` | Multi-family detection (exploit markers, NemesIIS `X-P`, agent rhythm, recon sweeps, UA rotation, leet-folded UAs, `ArtexeAtlasBot` suppression) | `python/artex_log_hunter.py` CLI + real-time UA rotation / leet-fold / `X-P` / marker guards |
 
 ---
 
@@ -26,12 +30,12 @@ Traditional scanners fire static wordlists and stop on generic HTTP errors. **Au
 ```mermaid
 flowchart LR
     Req["Incoming HTTP Request"] --> Edge["Edge / WAF (Nginx / Cloudflare)"]
-    Edge --> Norm["IP Canonicalization & Loopback Exemption"]
-    Norm --> Trav["Path Traversal & Double-Encoding Gate"]
-    Trav --> Decoy["Decoy Path / Prefix Trap (Auto-Block)"]
-    Decoy --> Block["Blocked IP & Maintenance Gate (Lock-Free Write)"]
-    Block --> Rate["Bounded-Memory Rate Limit & 404 Burst Guard"]
-    Rate --> App["App-Layer Bounds (Content-Length, LIMIT/OFFSET, FTS/LIKE, SSE Cap)"]
+    Edge --> Host["Host Allowlist (421/444) & CL+TE Smuggling Gate (400)"]
+    Host --> CT["Charset / Content-Type Gate (415) & Traversal/HPP Gate (400)"]
+    CT --> Decoy["ARTEX Marker / X-P / Decoy Trap (Auto-Block)"]
+    Decoy --> UA["Leet-Fold UA & UA-Rotation Guard (403/429 + Retry-After)"]
+    UA --> Rate["Bounded-Memory Rate Limit & 404 Burst Guard (Retry-After >= 120s)"]
+    Rate --> App["App-Layer Bounds (Content-Length, LIMIT/OFFSET, FTS/LIKE, SSE Cap, IdempotencyGuard)"]
     App --> Resp["Minimal Error Surface + no-store on Auth/Admin"]
 ```
 
@@ -42,22 +46,25 @@ flowchart LR
 ```text
 artex-defense-playbook/
 ├── python/
-│   └── artex_guard.py            # Zero-dependency Python guard (SQLite persistence, banner mixin, FTS5/LIKE sanitizers)
+│   ├── artex_guard.py            # Zero-dependency Python guard (SQLite persistence, WAF evasion/Host/UA/Idempotency guards, banner mixin, FTS5/LIKE)
+│   └── artex_log_hunter.py       # Zero-dependency Nginx/Apache/IIS multi-family log triage CLI
 ├── node/
-│   └── artex-guard.mjs           # Zero-dependency Node/Express ESM middleware + stream slot cap
+│   └── artex-guard.mjs           # Zero-dependency Node/Express ESM middleware (full feature parity)
 ├── edge/
-│   ├── nginx-artex-defense.conf  # Drop-in Nginx rules (decoys, traversal, rate limits, 64KB cap, banner suppression)
-│   └── cloudflare-waf-rules.md   # Ready-to-paste Cloudflare WAF expressions
+│   ├── nginx-artex-defense.conf  # Drop-in Nginx rules (Host drop, H2 stream cap, charset, markers, source maps, Retry-After 3600)
+│   └── cloudflare-waf-rules.md   # Ready-to-paste Cloudflare WAF expressions (Rules 1–7 + Cf-Mitigated note)
 ├── docs/
-│   ├── THREAT_MODEL.md           # Autonomous agent attack loop & invariants
-│   └── PR_SECURITY_CHECKLIST.md  # Pre-merge & pre-deploy security checklist
+│   ├── ARTEX_CODEBASE_ANALYSIS.md # Deep source analysis of BaaRai/ARTEX, haveibeenartexed & turingpot
+│   ├── THREAT_MODEL.md            # Autonomous agent attack loop & defensive invariants
+│   └── PR_SECURITY_CHECKLIST.md   # Pre-merge & pre-deploy security checklist
 ├── agent-skill/
-│   └── SKILL.md                  # Drop-in skill for AI coding agents (Antigravity, Claude Code, Cursor)
+│   └── SKILL.md                   # Drop-in skill for AI coding agents (Antigravity, Claude Code, Cursor)
 ├── tests/
-│   ├── test_artex_guard.py       # Benign pytest self-verification suite (23 tests)
-│   └── test_artex_guard_node.mjs # Built-in node --test verification suite (8 tests)
-├── .github/workflows/ci.yml      # GitHub Actions CI (ruff + pytest + node --test)
-└── pyproject.toml                # Zero-config pytest discovery
+│   ├── test_artex_guard.py        # Benign pytest suite (38 tests)
+│   ├── test_artex_log_hunter.py   # Log triage pytest suite (5 tests)
+│   └── test_artex_guard_node.mjs  # Built-in node --test suite (12 tests)
+├── .github/workflows/ci.yml       # GitHub Actions CI (ruff + pytest + node --test)
+└── pyproject.toml                 # Zero-config pytest discovery
 ```
 
 ---
@@ -69,7 +76,7 @@ artex-defense-playbook/
 ```python
 from python.artex_guard import (
     ArtexGuard,
-    HardenedHTTPHandlerMixin,
+    IdempotencyGuard,
     bound_search_terms,
     build_fts5_match,
     clamp_int,
@@ -77,79 +84,82 @@ from python.artex_guard import (
     validate_content_length,
 )
 
-# Pass db_path to persist blocked IPs & audit logs across restarts
-guard = ArtexGuard(db_path="artex_ops.db")
+guard = ArtexGuard(
+    allowed_hosts=frozenset({"example.com", "api.example.com"}),
+    ban_retry_after_sec=3600,   # >= 120s triggers ARTEX TargetHealthTracker ban cooldown
+    block_hpp=True,
+    db_path="artex_ops.db",     # persists blocked IPs & audit logs across restarts
+)
+idem = IdempotencyGuard(ttl_sec=60.0)
 
-# Inside your HTTP handler (GET / HEAD / POST):
-decision = guard.inspect_request(client_ip=ip, raw_path=request.path, method=request.method)
+decision = guard.inspect_request(
+    client_ip=ip,
+    raw_path=request.path_with_query,
+    method=request.method,
+    headers=dict(request.headers),
+)
 if not decision.allowed:
-    return Response(decision.message, status=decision.status_code)
+    return Response(decision.message, status=decision.status_code, headers=dict(decision.headers))
 
-# On 404 responses:
-guard.record_probe_hit(client_ip=ip, raw_path=request.path)
-
-# Bound query & body inputs to stop app-layer DoS:
-limit = clamp_int(query.get("limit"), default=50, lo=1, hi=200)
-terms = bound_search_terms(query.get("q", ""), max_terms=8, max_term_len=64)
-fts_expr = build_fts5_match(terms)
-like_pat = f"%{escape_like(terms[0])}%" if terms else ""
-length = validate_content_length(headers.get("Content-Length"), max_bytes=65536)
+# Protect state-changing endpoints against H2 single-packet / last-byte H1 races:
+if not idem.try_acquire(f"{user_id}:{idem_key}"):
+    return Response("Duplicate request", status=409)
+try:
+    ...
+    idem.release(f"{user_id}:{idem_key}", complete=True)
+except Exception:
+    idem.release(f"{user_id}:{idem_key}", complete=False)
+    raise
 ```
 
 ### 2. Node.js / Express (zero dependencies, ESM)
 
 ```js
 import express from 'express';
-import {
-  ArtexGuard,
-  createArtexGuardMiddleware,
-  sanitizeFts5Term,
-  escapeLike,
-} from './node/artex-guard.mjs';
+import { ArtexGuard, IdempotencyGuard, createArtexGuardMiddleware } from './node/artex-guard.mjs';
 
 const app = express();
 app.disable('x-powered-by');
 
 const guard = new ArtexGuard({
+  allowedHosts: ['example.com', 'api.example.com'],
+  banRetryAfterSec: 3600,
+  maxDistinctUasPerIp: 4,
+  blockHpp: true,
   apiRateLimit: 120,
   probeBurstLimit: 15,
   maxSsePerIp: 10,
 });
+const idem = new IdempotencyGuard({ ttlSec: 60 });
 
 app.use(createArtexGuardMiddleware({ guard, maxBodyBytes: 65536 }));
 ```
 
-### 3. Run Self-Verification Tests Locally
+### 3. Log Triage CLI (`artex_log_hunter.py`)
 
 ```bash
-# Python tests (23 tests — works out of the box via pyproject.toml)
+# Scan Nginx/Apache Combined or IIS W3C logs for multi-family ARTEX indicators
+python -m python.artex_log_hunter /var/log/nginx/access.log
+
+# JSON output for SIEM / alerting pipelines
+python -m python.artex_log_hunter /var/log/nginx/access.log --json
+```
+
+### 4. Run Self-Verification Tests Locally
+
+```bash
+# Python tests (43 tests — works out of the box via pyproject.toml)
 pytest -v
 
-# Node.js tests (8 tests — Node 18+)
+# Node.js tests (12 tests — Node 18+)
 node --test tests/test_artex_guard_node.mjs
 ```
 
 ---
 
-## Core Defensive Invariants Covered
-
-1. **Decoy Path & Prefix Traps**: Immediate auto-block on credential/recon paths (`/.env`, `/.git/`, `/.aws/`, `/wp-admin`, `/actuator/`, `/backup.sql`, etc.) across `GET`, `HEAD`, and `POST`.
-2. **Double-Encoded Traversal Rejection**: Rejects `..`, `%2e`, `%2f`, `%5c`, `%00`, `%252e`, `%252f`, `%255c`, `\`, and NUL bytes across Python, Node, Nginx, and Cloudflare WAF before routing.
-3. **IP Canonicalization & 404 Burst Auto-Blocking**: Unwraps IPv4-mapped IPv6 (`::ffff:x.x.x.x`), prevents admin self-block (`actor_ip`), deduplicates audit entries for already-blocked IPs, and auto-blocks rapid 404 probing within a sliding window.
-4. **Defender-Safe Bounded Memory**: Hard caps on tracked IP maps (`max_tracked_ips`), blocklists (`max_blocked_ips`), and audit logs (`max_audit_logs`) so spoofed-IP floods cannot OOM the defense layer itself.
-5. **Lock-Free Socket Writes & SQLite Persistence**: Copy snapshots (`blocked_snapshot()`, `audit_snapshot()`) under lock before writing to sockets; pass `db_path` in Python to persist blocked IPs and audit logs across restarts.
-6. **App-Layer DoS Bounds**:
-   - Reject negative, boolean, hex, or oversized `Content-Length` before reading the socket (prevents `rfile.read(-1)` OOM).
-   - Clamp `limit` / `offset` / `days` query parameters (prevents SQLite `LIMIT -1` full-table dumps).
-   - Bound search term count/length and sanitize FTS5 operators & LIKE wildcards (`%`, `_`, `\`).
-   - Cap concurrent SSE / streaming connections per IP in Python, Node, and Nginx.
-7. **Information & Cache Hardening**: Suppress server version banners (`HardenedHTTPHandlerMixin`, `X-Powered-By` removal, `server_tokens off`), never leak stack traces in HTTP errors, and enforce `Cache-Control: no-store` on `/api/admin/*` and `/api/auth/*`.
-
----
-
 ## Responsible Use
 
-All test suites and examples in this repository use **benign local probes** intended solely for defending and verifying systems you own or are explicitly authorized to test.
+All test suites, log triage tools, and edge rules in this repository are strictly for **defending and verifying systems you own or are explicitly authorized to protect**. No offensive prompt-injection or hack-back payloads are included.
 
 ## License
 

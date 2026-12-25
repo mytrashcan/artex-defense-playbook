@@ -19,9 +19,7 @@ jobs:
           python-version: "3.12"
       - run: pip install pytest ruff
       - run: ruff check python tests
-      - run: pytest tests/test_artex_guard.py -v
-        env:
-          PYTHONPATH: .
+      - run: pytest -v
 
   node-tests:
     runs-on: ubuntu-latest

@@ -3,13 +3,20 @@ import assert from 'node:assert/strict';
 
 import {
   ArtexGuard,
+  IdempotencyGuard,
   boundSearchTerms,
   clampInt,
   createArtexGuardMiddleware,
   escapeLike,
+  hasArtexMarker,
+  hasHppDuplicateKeys,
+  hasRequestSmugglingHeaders,
   hasTraversalProbe,
+  isArtexUserAgent,
   sanitizeFts5Term,
   validateContentLength,
+  validateContentType,
+  validateHostHeader,
 } from '../node/artex-guard.mjs';
 
 test('decoy path blocks subsequent requests from non-loopback IP', () => {
@@ -118,4 +125,88 @@ test('Node rejects hex Content-Length, encoded backslash/NUL traversal, and self
   const guard = new ArtexGuard();
   assert.equal(guard.blockIp('203.0.113.5', 'oops', { actorIp: '203.0.113.5' }), false);
   assert.equal(guard.isBlocked('203.0.113.5'), false);
+});
+
+test('Node rejects WAF-evasion charsets, CL+TE smuggling, HPP, and spoofed Host headers', () => {
+  assert.equal(validateContentType('application/json; charset=ibm037').ok, false);
+  assert.equal(validateContentType('application/json; charset=utf-16be').ok, false);
+  assert.equal(validateContentType('application/json; charset="utf-8"').ok, false);
+  assert.equal(validateContentType('application/json; charset=utf-8').ok, true);
+
+  assert.equal(hasRequestSmugglingHeaders({ 'Content-Length': '5', 'Transfer-Encoding': 'chunked' }), true);
+  assert.equal(hasHppDuplicateKeys('/api/items?id=1&id=2'), true);
+  assert.equal(validateHostHeader('api.example.com:443', ['api.example.com']), true);
+  assert.equal(validateHostHeader('internal.local', ['api.example.com']), false);
+
+  const guard = new ArtexGuard({ allowedHosts: ['api.example.com'], blockHpp: true });
+  assert.equal(
+    guard.inspectRequest({ clientIp: '198.51.100.10', rawPath: '/api/a', host: 'internal.local' }).statusCode,
+    421,
+  );
+  assert.equal(
+    guard.inspectRequest({
+      clientIp: '198.51.100.10',
+      rawPath: '/api/a',
+      host: 'api.example.com',
+      contentType: 'application/json; charset=ibm500',
+    }).statusCode,
+    415,
+  );
+  assert.equal(
+    guard.inspectRequest({
+      clientIp: '198.51.100.10',
+      rawPath: '/api/a?id=1&id=2',
+      host: 'api.example.com',
+    }).statusCode,
+    400,
+  );
+});
+
+test('Node detects ARTEX markers, leet-folded UAs, UA rotation, and sets Retry-After', () => {
+  assert.equal(hasArtexMarker('/?x=artex_session_1'), true);
+  assert.equal(isArtexUserAgent('4.R.T.3.X/1.0'), true);
+  assert.equal(isArtexUserAgent('ArtexeAtlasBot/1.0'), false);
+
+  const guard = new ArtexGuard({ maxDistinctUasPerIp: 4, banRetryAfterSec: 3600 });
+  const ip = '203.0.113.120';
+  for (let i = 0; i < 3; i++) {
+    assert.equal(guard.inspectRequest({ clientIp: ip, rawPath: '/', userAgent: `UA/${i}` }).allowed, true);
+  }
+  const rotated = guard.inspectRequest({ clientIp: ip, rawPath: '/', userAgent: 'UA/3' });
+  assert.equal(rotated.allowed, false);
+  assert.equal(rotated.statusCode, 429);
+  assert.equal(Number(rotated.headers['Retry-After']) >= 120, true);
+  assert.equal(guard.isBlocked(ip), true);
+});
+
+test('Node middleware forwards Retry-After header on blocked/ban response', () => {
+  const guard = new ArtexGuard({ banRetryAfterSec: 3600 });
+  const mw = createArtexGuardMiddleware({ guard });
+  const headers = {};
+  const res = {
+    statusCode: 200,
+    removeHeader: () => {},
+    setHeader: (k, v) => { headers[k] = v; },
+    end: () => {},
+  };
+  mw(
+    { url: '/index.aspx', method: 'POST', ip: '203.0.113.150', headers: { 'x-p': 'TVqQ' } },
+    res,
+    () => { assert.fail('should not call next'); },
+  );
+  assert.equal(res.statusCode, 403);
+  assert.equal(headers['Retry-After'], '3600');
+});
+
+test('IdempotencyGuard blocks concurrent race bursts and allows failed retries', () => {
+  let t = 1000;
+  const idem = new IdempotencyGuard({ ttlSec: 30, now: () => t });
+  assert.equal(idem.tryAcquire('u1:tx1'), true);
+  assert.equal(idem.tryAcquire('u1:tx1'), false);
+  idem.release('u1:tx1', { complete: true });
+  assert.equal(idem.tryAcquire('u1:tx1'), false);
+  t += 31_000;
+  assert.equal(idem.tryAcquire('u1:tx1'), true);
+  idem.release('u1:tx1', { complete: false });
+  assert.equal(idem.tryAcquire('u1:tx1'), true);
 });

@@ -21,6 +21,11 @@ export const DEFAULT_DECOY_PATHS = new Set([
   '/actuator/env',
   '/actuator/heapdump',
   '/server-status',
+  '/artexnullaction9191.action',
+  '/swagger.json',
+  '/openapi.json',
+  '/graphiql',
+  '/debug/pprof',
 ]);
 
 export const DEFAULT_DECOY_PREFIXES = [
@@ -32,7 +37,23 @@ export const DEFAULT_DECOY_PREFIXES = [
   '/wp-includes/',
   '/actuator/',
   '/phpmyadmin',
+  '/artex_no_such_zzz_',
+  '/artex-probe-',
+  '/debug/pprof',
 ];
+
+export const ARTEX_STRING_MARKERS = [
+  'artex_test_',
+  'artex_session_',
+  'artex_backdoor',
+  'nemesiis-',
+];
+
+const DISALLOWED_CHARSETS = ['ibm037', 'ibm500', 'ebcdic', 'utf-16', 'utf-16be', 'utf-16le', 'utf-32'];
+const ALLOWED_CHARSETS = new Set(['utf-8', 'utf8', 'us-ascii', 'ascii']);
+const SUSPICIOUS_UA_TOKENS = ['artex', 'antifox', 'scopeweaver', 'cyberstrikeai', 'hexstrike'];
+const BENIGN_UA_SUPPRESSIONS = ['artexeatlasbot'];
+const CT_PARAM_NAME_RE = /^[a-z0-9!#$&^_.+-]+$/;
 
 export function normalizeIp(ip) {
   const raw = String(ip || '').trim();
@@ -108,6 +129,147 @@ export function validateContentLength(rawHeader, maxBytes = 65536) {
   return n;
 }
 
+export function validateContentType(contentType) {
+  if (!contentType) return { ok: true, reason: 'ok' };
+  const raw = String(contentType).trim();
+  if (!raw) return { ok: true, reason: 'ok' };
+  const parts = raw.split(';').map((p) => p.trim());
+  const seen = new Set();
+  for (const param of parts.slice(1)) {
+    if (!param) continue;
+    const eqIdx = param.indexOf('=');
+    if (eqIdx === -1) return { ok: false, reason: 'malformed_content_type_param' };
+    const key = param.slice(0, eqIdx).trim().toLowerCase();
+    const val = param.slice(eqIdx + 1).trim();
+    if (!CT_PARAM_NAME_RE.test(key)) return { ok: false, reason: 'invalid_content_type_param' };
+    if (seen.has(key)) return { ok: false, reason: 'duplicate_content_type_param' };
+    seen.add(key);
+    if (key === 'charset') {
+      if (val.startsWith('"') || val.endsWith('"')) {
+        return { ok: false, reason: 'quoted_charset_disallowed' };
+      }
+      const lowVal = val.toLowerCase();
+      if (DISALLOWED_CHARSETS.some((b) => lowVal.includes(b)) || !ALLOWED_CHARSETS.has(lowVal)) {
+        return { ok: false, reason: 'disallowed_charset' };
+      }
+    } else if (key !== 'boundary' && key !== 'version') {
+      return { ok: false, reason: 'unexpected_content_type_param' };
+    }
+  }
+  return { ok: true, reason: 'ok' };
+}
+
+export function hasHppDuplicateKeys(rawUrl) {
+  if (!rawUrl) return false;
+  const s = String(rawUrl);
+  const qIdx = s.indexOf('?');
+  const query = qIdx === -1 ? s : s.slice(qIdx + 1);
+  if (!query) return false;
+  const params = new URLSearchParams(query);
+  const seen = new Set();
+  for (const [key] of params.entries()) {
+    const low = key.toLowerCase();
+    if (seen.has(low)) return true;
+    seen.add(low);
+  }
+  return false;
+}
+
+export function hasRequestSmugglingHeaders(headers) {
+  if (!headers || typeof headers !== 'object') return false;
+  let hasCl = false;
+  let hasTe = false;
+  for (const [k, v] of Object.entries(headers)) {
+    const lk = k.trim().toLowerCase();
+    if (lk === 'content-length') {
+      hasCl = true;
+    } else if (lk === 'transfer-encoding') {
+      hasTe = true;
+      const lv = String(v ?? '').trim().toLowerCase();
+      if ((lv && lv !== 'chunked') || lv.includes(';')) {
+        return true;
+      }
+    }
+  }
+  return hasCl && hasTe;
+}
+
+export function validateHostHeader(host, allowedHosts) {
+  if (!allowedHosts || (allowedHosts instanceof Set ? allowedHosts.size === 0 : allowedHosts.length === 0)) {
+    return true;
+  }
+  if (!host) return false;
+  const raw = String(host).trim().toLowerCase();
+  if (!raw || /[\s\r\n/\\@]/.test(raw)) return false;
+  let hostname;
+  if (raw.startsWith('[')) {
+    const closeIdx = raw.indexOf(']');
+    if (closeIdx === -1) return false;
+    hostname = raw.slice(1, closeIdx);
+  } else {
+    hostname = raw.split(':', 1)[0];
+  }
+  const allowSet = new Set(Array.from(allowedHosts, (h) => String(h).trim().toLowerCase()));
+  return allowSet.has(hostname);
+}
+
+export function isArtexUserAgent(ua) {
+  if (!ua) return false;
+  const low = String(ua).toLowerCase();
+  if (BENIGN_UA_SUPPRESSIONS.some((b) => low.includes(b))) return false;
+  const folded = low
+    .replace(/4/g, 'a')
+    .replace(/3/g, 'e')
+    .replace(/1/g, 'i')
+    .replace(/0/g, 'o')
+    .replace(/[^a-z0-9]/g, '');
+  return SUSPICIOUS_UA_TOKENS.some((t) => folded.includes(t));
+}
+
+export function hasArtexMarker(rawPath) {
+  const low = String(rawPath || '').toLowerCase();
+  return ARTEX_STRING_MARKERS.some((m) => low.includes(m));
+}
+
+export class IdempotencyGuard {
+  constructor({ ttlSec = 60, maxEntries = 5000, now = () => Date.now() } = {}) {
+    this.ttlMs = ttlSec * 1000;
+    this.maxEntries = maxEntries;
+    this.now = now;
+    this._keys = new Map();
+  }
+
+  _prune(now) {
+    for (const [k, entry] of this._keys.entries()) {
+      if (entry.expiresAt <= now) this._keys.delete(k);
+    }
+    while (this._keys.size > this.maxEntries) {
+      const oldest = this._keys.keys().next().value;
+      this._keys.delete(oldest);
+    }
+  }
+
+  tryAcquire(scopeKey) {
+    if (!scopeKey) return false;
+    const now = this.now();
+    this._prune(now);
+    const existing = this._keys.get(scopeKey);
+    if (existing && existing.expiresAt > now) return false;
+    this._keys.set(scopeKey, { expiresAt: now + this.ttlMs, complete: false });
+    return true;
+  }
+
+  release(scopeKey, { complete = true } = {}) {
+    if (!scopeKey) return;
+    if (complete) {
+      this._keys.delete(scopeKey);
+      this._keys.set(scopeKey, { expiresAt: this.now() + this.ttlMs, complete: true });
+    } else {
+      this._keys.delete(scopeKey);
+    }
+  }
+}
+
 export class ArtexGuard {
   constructor(options = {}) {
     this.decoyPaths = options.decoyPaths || DEFAULT_DECOY_PATHS;
@@ -120,12 +282,58 @@ export class ArtexGuard {
     this.maxBlockedIps = options.maxBlockedIps ?? 500;
     this.maxSsePerIp = options.maxSsePerIp ?? 10;
     this.exemptLoopback = options.exemptLoopback ?? true;
+    this.allowedHosts = options.allowedHosts
+      ? new Set(Array.from(options.allowedHosts, (h) => String(h).trim().toLowerCase()))
+      : null;
+    this.banRetryAfterSec = Math.max(1, Number(options.banRetryAfterSec ?? 3600));
+    this.maxDistinctUasPerIp = Math.max(1, Number(options.maxDistinctUasPerIp ?? 4));
+    this.uaWindowMs = (options.uaWindowSec ?? 300) * 1000;
+    this.blockHpp = Boolean(options.blockHpp);
+    this.blockSuspiciousUa = options.blockSuspiciousUa ?? true;
     this.now = options.now || (() => Date.now());
 
     this._blockedIps = new Map();
     this._probeHits = new Map();
     this._apiHits = new Map();
+    this._uaHits = new Map();
     this._sseCounts = new Map();
+  }
+
+  _retryAfterHeaders() {
+    return { 'Retry-After': String(this.banRetryAfterSec) };
+  }
+
+  _recordUserAgent(clientIp, userAgent) {
+    const norm = normalizeIp(clientIp);
+    const ua = String(userAgent || '').trim().slice(0, 200);
+    if (this._isExempt(norm) || !ua) return false;
+    const now = this.now();
+    const cutoff = now - this.uaWindowMs;
+    if (this._uaHits.size > this.maxTrackedIps) {
+      for (const [ip, seenMap] of this._uaHits.entries()) {
+        let newest = 0;
+        for (const ts of seenMap.values()) {
+          if (ts > newest) newest = ts;
+        }
+        if (newest <= cutoff) this._uaHits.delete(ip);
+      }
+      while (this._uaHits.size > this.maxTrackedIps) {
+        this._uaHits.delete(this._uaHits.keys().next().value);
+      }
+    }
+    const prev = this._uaHits.get(norm) || new Map();
+    const fresh = new Map();
+    for (const [u, ts] of prev.entries()) {
+      if (ts > cutoff) fresh.set(u, ts);
+    }
+    fresh.set(ua, now);
+    if (fresh.size >= this.maxDistinctUasPerIp) {
+      this._uaHits.delete(norm);
+      this.blockIp(norm, `UA rotation burst (${this.maxDistinctUasPerIp}+ distinct UAs)`);
+      return true;
+    }
+    this._uaHits.set(norm, fresh);
+    return false;
   }
 
   acquireStreamSlot(clientIp) {
@@ -229,12 +437,69 @@ export class ArtexGuard {
     return false;
   }
 
-  inspectRequest({ clientIp, rawPath, method = 'GET', isAdmin = false }) {
+  inspectRequest({
+    clientIp,
+    rawPath,
+    method = 'GET',
+    isAdmin = false,
+    headers = null,
+    userAgent = null,
+    host = null,
+    contentType = null,
+  }) {
     const pathOnly = String(rawPath || '').split('?')[0];
+    const lowerHeaders = {};
+    if (headers && typeof headers === 'object') {
+      for (const [k, v] of Object.entries(headers)) {
+        lowerHeaders[k.trim().toLowerCase()] = String(v ?? '');
+      }
+    }
+    const effUa = userAgent !== null ? userAgent : lowerHeaders['user-agent'];
+    const effHost = host !== null ? host : lowerHeaders.host;
+    const effCt = contentType !== null ? contentType : lowerHeaders['content-type'];
+
+    if (hasRequestSmugglingHeaders(headers)) {
+      this.recordProbeHit(clientIp, pathOnly);
+      return { allowed: false, statusCode: 400, code: 'request_smuggling' };
+    }
+
+    if (this.allowedHosts && !validateHostHeader(effHost, this.allowedHosts)) {
+      return { allowed: false, statusCode: 421, code: 'invalid_host' };
+    }
+
+    const ctCheck = validateContentType(effCt);
+    if (!ctCheck.ok) {
+      this.recordProbeHit(clientIp, pathOnly);
+      return { allowed: false, statusCode: 415, code: ctCheck.reason };
+    }
 
     if (hasTraversalProbe(rawPath)) {
       this.recordProbeHit(clientIp, pathOnly);
       return { allowed: false, statusCode: 400, code: 'bad_request' };
+    }
+
+    if (this.blockHpp && hasHppDuplicateKeys(rawPath)) {
+      return { allowed: false, statusCode: 400, code: 'hpp_detected' };
+    }
+
+    if (lowerHeaders['x-p']) {
+      this.blockIp(clientIp, 'NemesIIS X-P loader header');
+      return {
+        allowed: false,
+        statusCode: 403,
+        code: 'exploit_marker',
+        headers: this._retryAfterHeaders(),
+      };
+    }
+
+    if (hasArtexMarker(rawPath)) {
+      this.blockIp(clientIp, `ARTEX marker probe (${String(rawPath || '').slice(0, 48)})`);
+      return {
+        allowed: false,
+        statusCode: 404,
+        code: 'not_found',
+        headers: this._retryAfterHeaders(),
+      };
     }
 
     if (this.isDecoyPath(pathOnly)) {
@@ -244,13 +509,41 @@ export class ArtexGuard {
 
     if (!isAdmin && !pathOnly.startsWith('/api/auth/signin') && !pathOnly.startsWith('/api/admin/')) {
       if (this.isBlocked(clientIp)) {
-        return { allowed: false, statusCode: 403, code: 'ip_blocked' };
+        return {
+          allowed: false,
+          statusCode: 403,
+          code: 'ip_blocked',
+          headers: this._retryAfterHeaders(),
+        };
       }
+    }
+
+    if (this.blockSuspiciousUa && isArtexUserAgent(effUa)) {
+      return {
+        allowed: false,
+        statusCode: 403,
+        code: 'suspicious_ua',
+        headers: this._retryAfterHeaders(),
+      };
+    }
+
+    if (effUa && this._recordUserAgent(clientIp, effUa)) {
+      return {
+        allowed: false,
+        statusCode: 429,
+        code: 'ua_rotation',
+        headers: this._retryAfterHeaders(),
+      };
     }
 
     if (pathOnly.startsWith('/api/') && !pathOnly.startsWith('/api/admin/') && !pathOnly.startsWith('/api/auth/')) {
       if (this.isApiRateLimited(clientIp)) {
-        return { allowed: false, statusCode: 429, code: 'rate_limited' };
+        return {
+          allowed: false,
+          statusCode: 429,
+          code: 'rate_limited',
+          headers: this._retryAfterHeaders(),
+        };
       }
     }
 
@@ -290,11 +583,17 @@ export function createArtexGuardMiddleware(options = {}) {
       rawPath,
       method: req.method || 'GET',
       isAdmin: Boolean(req.user?.isAdmin),
+      headers: req.headers || null,
     });
 
     if (!decision.allowed) {
       res.statusCode = decision.statusCode;
       res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      if (decision.headers) {
+        for (const [hk, hv] of Object.entries(decision.headers)) {
+          res.setHeader(hk, hv);
+        }
+      }
       res.end(JSON.stringify({ error: decision.code }));
       return;
     }
