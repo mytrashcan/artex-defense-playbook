@@ -56,13 +56,13 @@ const BENIGN_UA_SUPPRESSIONS = ['artexeatlasbot'];
 const CT_PARAM_NAME_RE = /^[a-z0-9!#$&^_.+-]+$/;
 
 export function normalizeIp(ip) {
-  const raw = String(ip || '').trim();
+  const raw = String(ip || '').trim().toLowerCase();
   if (!raw) return '';
   if (raw.startsWith('::ffff:')) {
     const v4 = raw.slice(7);
     if (net.isIPv4(v4)) return v4;
   }
-  return raw.toLowerCase();
+  return raw;
 }
 
 export function hasTraversalProbe(rawPath) {

@@ -13,6 +13,7 @@ import {
   hasRequestSmugglingHeaders,
   hasTraversalProbe,
   isArtexUserAgent,
+  normalizeIp,
   sanitizeFts5Term,
   validateContentLength,
   validateContentType,
@@ -225,4 +226,11 @@ test('IdempotencyGuard blocks concurrent race bursts and allows failed retries',
   assert.equal(idem.tryAcquire('u1:tx1'), true);
   idem.release('u1:tx1', { complete: false });
   assert.equal(idem.tryAcquire('u1:tx1'), true);
+});
+
+test('Node normalizeIp unwraps uppercase IPv4-mapped IPv6 addresses', () => {
+  assert.equal(normalizeIp('::FFFF:203.0.113.10'), '203.0.113.10');
+  const guard = new ArtexGuard();
+  guard.blockIp('203.0.113.10', 'recon');
+  assert.equal(guard.isBlocked('::FFFF:203.0.113.10'), true);
 });

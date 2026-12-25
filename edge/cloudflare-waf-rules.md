@@ -80,11 +80,11 @@ not (http.request.uri.path starts_with "/api/auth/")
 - **Expression**:
 ```text
 (ends_with(lower(http.request.uri.path), ".map")) or
-(lower(http.request.uri.path) starts_with "/swagger") or
-(lower(http.request.uri.path) eq "/openapi.json") or
-(lower(http.request.uri.path) eq "/api-docs") or
-(lower(http.request.uri.path) eq "/redoc") or
-(lower(http.request.uri.path) eq "/graphiql") or
-(lower(http.request.uri.path) eq "/playground") or
-(lower(http.request.uri.path) starts_with "/debug/pprof")
+(lower(http.request.uri.path) contains "/swagger") or
+(lower(http.request.uri.path) contains "/openapi.json") or
+(lower(http.request.uri.path) contains "/api-docs") or
+(lower(http.request.uri.path) contains "/redoc") or
+(lower(http.request.uri.path) contains "/graphiql") or
+(lower(http.request.uri.path) contains "/playground") or
+(lower(http.request.uri.path) contains "/debug/pprof")
 ```
