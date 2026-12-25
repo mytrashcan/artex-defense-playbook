@@ -181,3 +181,25 @@ def test_hardened_http_handler_suppresses_banner():
     handler = HardenedHTTPHandlerMixin()
     assert handler.version_string() == "server"
     assert "Python" not in handler.version_string()
+
+
+def test_ipv4_mapped_ipv6_cannot_bypass_blocklist():
+    guard = ArtexGuard()
+    guard.block_ip("203.0.113.10", "recon")
+    assert guard.is_blocked("::ffff:203.0.113.10")
+    assert normalize_ip("::ffff:203.0.113.10") == "203.0.113.10"
+
+
+def test_already_blocked_ip_does_not_flood_audit_log():
+    guard = ArtexGuard()
+    for _ in range(10):
+        guard.inspect_request(client_ip="203.0.113.55", raw_path="/.env", method="GET")
+    assert len(guard.audit_snapshot()) == 1
+
+
+def test_encoded_backslash_nul_and_bool_content_length_rejected():
+    assert has_traversal_probe("/static/%5c..%5csecret")
+    assert has_traversal_probe("/static/file%00.png")
+    assert clamp_int(True, default=50, lo=1, hi=200) == 50
+    with pytest.raises(ValueError):
+        validate_content_length(True)

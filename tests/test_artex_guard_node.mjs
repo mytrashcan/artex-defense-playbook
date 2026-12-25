@@ -110,3 +110,9 @@ test('middleware strips X-Powered-By header', () => {
   );
   assert.deepEqual(removed, ['X-Powered-By']);
 });
+
+test('Node rejects hex Content-Length and encoded backslash/NUL traversal', () => {
+  assert.throws(() => validateContentLength('0x10'));
+  assert.equal(hasTraversalProbe('/files/%5c..%5cetc/passwd'), true);
+  assert.equal(hasTraversalProbe('/files/test%00.png'), true);
+});

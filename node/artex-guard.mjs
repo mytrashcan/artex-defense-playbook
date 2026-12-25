@@ -50,8 +50,11 @@ export function hasTraversalProbe(rawPath) {
     low.includes('..') ||
     low.includes('%2e') ||
     low.includes('%2f') ||
+    low.includes('%5c') ||
+    low.includes('%00') ||
     low.includes('%252e') ||
     low.includes('%252f') ||
+    low.includes('%255c') ||
     low.includes('\\') ||
     low.includes('\0')
   );
@@ -94,11 +97,12 @@ export function escapeLike(term, escapeChar = '\\') {
 
 export function validateContentLength(rawHeader, maxBytes = 65536) {
   if (rawHeader === undefined || rawHeader === null || rawHeader === '') return 0;
-  const n = Number(rawHeader);
-  if (!Number.isInteger(n) || n < 0) {
+  const trimmed = String(rawHeader).trim();
+  if (!/^\d+$/.test(trimmed)) {
     throw new Error('Invalid or negative Content-Length');
   }
-  if (n > maxBytes) {
+  const n = Number.parseInt(trimmed, 10);
+  if (!Number.isSafeInteger(n) || n > maxBytes) {
     throw new Error(`Request body exceeds limit (${maxBytes} bytes)`);
   }
   return n;

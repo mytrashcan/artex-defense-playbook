@@ -63,12 +63,15 @@ class GuardDecision:
 
 
 def normalize_ip(ip: str) -> str:
-    """Return canonical IPv4/IPv6 form, or stripped raw string if invalid."""
+    """Return canonical IPv4/IPv6 form (unwrapping IPv4-mapped IPv6), or stripped raw string."""
     raw = (ip or "").strip()
     if not raw:
         return ""
     try:
-        return str(ipaddress.ip_address(raw))
+        addr = ipaddress.ip_address(raw)
+        if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+            return str(addr.ipv4_mapped)
+        return str(addr)
     except ValueError:
         return raw
 
@@ -82,13 +85,13 @@ def has_traversal_probe(raw_path: str) -> bool:
     low = (raw_path or "").lower()
     return any(
         tok in low
-        for tok in ("..", "%2e", "%2f", "%252e", "%252f", "\\", "\x00")
+        for tok in ("..", "%2e", "%2f", "%5c", "%00", "%252e", "%252f", "%255c", "\\", "\x00")
     )
 
 
 def clamp_int(val: str | int | None, default: int, lo: int, hi: int) -> int:
     """Clamp pagination/range parameters to [lo, hi] (blocks SQLite LIMIT -1)."""
-    if val is None or val == "":
+    if val is None or val == "" or isinstance(val, bool):
         return default
     try:
         parsed = int(val)
@@ -105,6 +108,8 @@ def validate_content_length(raw_header: str | int | None, max_bytes: int = 65536
     """
     if raw_header is None or raw_header == "":
         return 0
+    if isinstance(raw_header, bool):
+        raise ValueError("Invalid Content-Length")  # noqa: TRY004
     try:
         length = int(raw_header)
     except (TypeError, ValueError) as exc:
@@ -348,6 +353,7 @@ class ArtexGuard:
             return False
         if actor_ip and normalize_ip(actor_ip) == norm:
             return False
+        newly_blocked = False
         with self._lock:
             if norm not in self._blocked_ips:
                 if len(self._blocked_ips) >= self._max_blocked_ips:
@@ -358,7 +364,9 @@ class ArtexGuard:
                     "reason": reason[:120],
                     "at": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
                 }
-        self._record_audit(actor, "block_ip", f"{norm} — {reason}")
+                newly_blocked = True
+        if newly_blocked:
+            self._record_audit(actor, "block_ip", f"{norm} — {reason}")
         return True
 
     def unblock_ip(self, client_ip: str, *, actor: str = "admin") -> bool:
