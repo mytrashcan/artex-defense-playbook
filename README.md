@@ -1,5 +1,7 @@
 # ARTEX Defense Playbook
 
+[![CI](https://github.com/mytrashcan/artex-defense-playbook/actions/workflows/ci.yml/badge.svg)](https://github.com/mytrashcan/artex-defense-playbook/actions/workflows/ci.yml)
+
 **Practical defense-in-depth patterns, drop-in middlewares, edge rules, and self-verification tests against ARTEX-class autonomous AI security agents and automated app-layer abuse.**
 
 > **한국어 요약**: 자율형 AI 보안 에이전트(ARTEX 계열)의 고속 정찰·적응형 익스플로잇·앱 레이어 DoS 패턴에 대응하기 위한 **실전 방어 코드(Python/Node/Nginx/Cloudflare WAF)**, **PR 보안 체크리스트**, **자가 검증 테스트 스위트**, **AI 에이전트용 `SKILL.md`** 모음집입니다.
@@ -40,20 +42,22 @@ flowchart LR
 ```text
 artex-defense-playbook/
 ├── python/
-│   └── artex_guard.py            # Zero-dependency Python defense engine + HTTP/FastAPI helpers
+│   └── artex_guard.py            # Zero-dependency Python guard (SQLite persistence, banner mixin, FTS5/LIKE sanitizers)
 ├── node/
-│   └── artex-guard.mjs           # Zero-dependency Node/Express ESM middleware
+│   └── artex-guard.mjs           # Zero-dependency Node/Express ESM middleware + stream slot cap
 ├── edge/
-│   ├── nginx-artex-defense.conf  # Drop-in Nginx rules (decoys, traversal, rate limits, banner suppression)
+│   ├── nginx-artex-defense.conf  # Drop-in Nginx rules (decoys, traversal, rate limits, 64KB cap, banner suppression)
 │   └── cloudflare-waf-rules.md   # Ready-to-paste Cloudflare WAF expressions
 ├── docs/
 │   ├── THREAT_MODEL.md           # Autonomous agent attack loop & invariants
 │   └── PR_SECURITY_CHECKLIST.md  # Pre-merge & pre-deploy security checklist
 ├── agent-skill/
 │   └── SKILL.md                  # Drop-in skill for AI coding agents (Antigravity, Claude Code, Cursor)
-└── tests/
-    ├── test_artex_guard.py       # Benign pytest self-verification suite
-    └── test_artex_guard_node.mjs # Built-in node --test verification suite
+├── tests/
+│   ├── test_artex_guard.py       # Benign pytest self-verification suite (23 tests)
+│   └── test_artex_guard_node.mjs # Built-in node --test verification suite (8 tests)
+├── .github/workflows/ci.yml      # GitHub Actions CI (ruff + pytest + node --test)
+└── pyproject.toml                # Zero-config pytest discovery
 ```
 
 ---
@@ -96,23 +100,32 @@ length = validate_content_length(headers.get("Content-Length"), max_bytes=65536)
 
 ```js
 import express from 'express';
-import { createArtexGuardMiddleware } from './node/artex-guard.mjs';
+import {
+  ArtexGuard,
+  createArtexGuardMiddleware,
+  sanitizeFts5Term,
+  escapeLike,
+} from './node/artex-guard.mjs';
 
 const app = express();
-app.use(createArtexGuardMiddleware({
+app.disable('x-powered-by');
+
+const guard = new ArtexGuard({
   apiRateLimit: 120,
   probeBurstLimit: 15,
-  maxBodyBytes: 65536,
-}));
+  maxSsePerIp: 10,
+});
+
+app.use(createArtexGuardMiddleware({ guard, maxBodyBytes: 65536 }));
 ```
 
 ### 3. Run Self-Verification Tests Locally
 
 ```bash
-# Python tests
-pytest tests/test_artex_guard.py -v
+# Python tests (23 tests — works out of the box via pyproject.toml)
+pytest -v
 
-# Node.js tests (Node 18+)
+# Node.js tests (8 tests — Node 18+)
 node --test tests/test_artex_guard_node.mjs
 ```
 
@@ -121,16 +134,16 @@ node --test tests/test_artex_guard_node.mjs
 ## Core Defensive Invariants Covered
 
 1. **Decoy Path & Prefix Traps**: Immediate auto-block on credential/recon paths (`/.env`, `/.git/`, `/.aws/`, `/wp-admin`, `/actuator/`, `/backup.sql`, etc.) across `GET`, `HEAD`, and `POST`.
-2. **Double-Encoded Traversal Rejection**: Rejects `..`, `%2e`, `%2f`, `%252e`, `%252f`, `\`, and NUL bytes before routing.
-3. **404 Burst Auto-Blocking**: Tracks rapid 404 probing per canonicalized IP within a sliding window.
-4. **Defender-Safe Bounded Memory**: Hard caps on tracked IP maps (`max_tracked_ips`) and blocklists (`max_blocked_ips`) so spoofed-IP floods cannot OOM the defense layer itself.
-5. **Lock-Free Socket Writes**: Never hold state locks across network I/O; copy snapshots under lock, release, then serialize/write.
+2. **Double-Encoded Traversal Rejection**: Rejects `..`, `%2e`, `%2f`, `%5c`, `%00`, `%252e`, `%252f`, `%255c`, `\`, and NUL bytes across Python, Node, Nginx, and Cloudflare WAF before routing.
+3. **IP Canonicalization & 404 Burst Auto-Blocking**: Unwraps IPv4-mapped IPv6 (`::ffff:x.x.x.x`), prevents admin self-block (`actor_ip`), deduplicates audit entries for already-blocked IPs, and auto-blocks rapid 404 probing within a sliding window.
+4. **Defender-Safe Bounded Memory**: Hard caps on tracked IP maps (`max_tracked_ips`), blocklists (`max_blocked_ips`), and audit logs (`max_audit_logs`) so spoofed-IP floods cannot OOM the defense layer itself.
+5. **Lock-Free Socket Writes & SQLite Persistence**: Copy snapshots (`blocked_snapshot()`, `audit_snapshot()`) under lock before writing to sockets; pass `db_path` in Python to persist blocked IPs and audit logs across restarts.
 6. **App-Layer DoS Bounds**:
-   - Reject negative `Content-Length` (`< 0`) and oversized payloads before reading the socket (prevents `rfile.read(-1)` OOM).
+   - Reject negative, boolean, hex, or oversized `Content-Length` before reading the socket (prevents `rfile.read(-1)` OOM).
    - Clamp `limit` / `offset` / `days` query parameters (prevents SQLite `LIMIT -1` full-table dumps).
-   - Bound search term count and per-term length (prevents FTS5/LIKE query amplification).
-   - Cap concurrent SSE / streaming connections per IP.
-7. **Information & Cache Hardening**: Suppress server version banners, never leak stack traces in HTTP errors, and enforce `Cache-Control: no-store` on `/api/admin/*` and `/api/auth/*`.
+   - Bound search term count/length and sanitize FTS5 operators & LIKE wildcards (`%`, `_`, `\`).
+   - Cap concurrent SSE / streaming connections per IP in Python, Node, and Nginx.
+7. **Information & Cache Hardening**: Suppress server version banners (`HardenedHTTPHandlerMixin`, `X-Powered-By` removal, `server_tokens off`), never leak stack traces in HTTP errors, and enforce `Cache-Control: no-store` on `/api/admin/*` and `/api/auth/*`.
 
 ---
 
