@@ -54,7 +54,10 @@ artex-defense-playbook/
 │   ├── nginx-artex-defense.conf  # Drop-in Nginx rules (Host drop, H2 stream cap, charset, markers, source maps, Retry-After 3600)
 │   └── cloudflare-waf-rules.md   # Ready-to-paste Cloudflare WAF expressions (Rules 1–7 + Cf-Mitigated note)
 ├── docs/
+│   ├── assets/
+│   │   └── live-detection-2026-12-26.png
 │   ├── ARTEX_CODEBASE_ANALYSIS.md # Deep source analysis of BaaRai/ARTEX, haveibeenartexed & turingpot
+│   ├── FIELD_OBSERVATIONS.md      # Real-world live detection logs & operational takeaways
 │   ├── THREAT_MODEL.md            # Autonomous agent attack loop & defensive invariants
 │   └── PR_SECURITY_CHECKLIST.md   # Pre-merge & pre-deploy security checklist
 ├── agent-skill/
@@ -154,6 +157,18 @@ pytest -v
 # Node.js tests (13 tests — Node 18+)
 node --test tests/test_artex_guard_node.mjs
 ```
+
+---
+
+## Live Field Observations
+
+![Live artex-guard detection log (2026-12-26)](docs/assets/live-detection-2026-12-26.png)
+
+- **`2026-12-26 00:55:43` (`ARTEX 스캔 차단`)**: `/worksec.php` (not in `DEFAULT_DECOY_PATHS` or `DEFAULT_DECOY_PREFIXES`) triggered the sliding-window 404/probe burst auto-block (`record_probe_hit`).
+- **`2026-12-26 00:55:46` (`ARTEX 정찰 탐지`, `+3s`)**: `/wp-admin.php` matched the `"/wp-admin"` decoy prefix rule (`DEFAULT_DECOY_PREFIXES`).
+- **`2026-12-26 00:55:49` (`ARTEX 정찰 탐지`, `+6s`)**: `/wp-login.php` matched the exact decoy path rule (`DEFAULT_DECOY_PATHS`).
+
+This is typical automated PHP/WordPress scanner traffic rather than confirmed `BaaRai/ARTEX` attribution, validating defense-in-depth between behavioral 404-burst blocking and decoy path/prefix traps in live traffic. See [docs/FIELD_OBSERVATIONS.md](docs/FIELD_OBSERVATIONS.md) for the full breakdown.
 
 ---
 
