@@ -62,7 +62,7 @@ artex-defense-playbook/
 ├── tests/
 │   ├── test_artex_guard.py        # Benign pytest suite (38 tests)
 │   ├── test_artex_log_hunter.py   # Log triage pytest suite (6 tests)
-│   └── test_artex_guard_node.mjs  # Built-in node --test suite (12 tests)
+│   └── test_artex_guard_node.mjs  # Built-in node --test suite (13 tests)
 ├── .github/workflows/ci.yml       # GitHub Actions CI (ruff + pytest + node --test)
 └── pyproject.toml                 # Zero-config pytest discovery
 ```
@@ -151,7 +151,7 @@ python -m python.artex_log_hunter /var/log/nginx/access.log --json
 # Python tests (44 tests — works out of the box via pyproject.toml)
 pytest -v
 
-# Node.js tests (12 tests — Node 18+)
+# Node.js tests (13 tests — Node 18+)
 node --test tests/test_artex_guard_node.mjs
 ```
 
