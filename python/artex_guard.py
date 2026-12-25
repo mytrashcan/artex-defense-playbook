@@ -14,12 +14,15 @@ Implements:
 from __future__ import annotations
 
 import ipaddress
+import json
+import sqlite3
 import threading
 import time
 from collections import defaultdict
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from pathlib import Path
 
 LOOPBACK_IPS = frozenset({"127.0.0.1", "::1"})
 
@@ -139,6 +142,52 @@ def requires_no_store(path: str, prefixes: tuple[str, ...] = ("/api/admin/", "/a
     return clean.startswith(prefixes)
 
 
+def sanitize_fts5_term(term: str) -> str:
+    """Wrap a user search term as an FTS5 phrase literal, neutralizing operators."""
+    cleaned = (term or "").strip()
+    if not cleaned:
+        return ""
+    cleaned = cleaned.replace('"', '""')
+    cleaned = "".join(ch for ch in cleaned if ord(ch) >= 0x20 and ch != "\x7f")
+    return f'"{cleaned}"' if cleaned else ""
+
+
+def build_fts5_match(terms: list[str]) -> str:
+    """Build a safe OR-joined FTS5 MATCH expression from bounded user terms."""
+    parts = [p for t in terms if (p := sanitize_fts5_term(t))]
+    return " OR ".join(parts)
+
+
+def escape_like(term: str, escape_char: str = "\\") -> str:
+    """Escape LIKE wildcards (%, _) and the escape character itself."""
+    return (
+        (term or "")
+        .replace(escape_char, escape_char + escape_char)
+        .replace("%", escape_char + "%")
+        .replace("_", escape_char + "_")
+    )
+
+
+class HardenedHTTPHandlerMixin:
+    """Drop-in mixin for http.server.BaseHTTPRequestHandler to suppress banners & error leaks."""
+
+    server_version = "server"
+    sys_version = ""
+
+    def version_string(self) -> str:
+        return "server"
+
+    def send_json_error(self, code: int, message: str = "Error") -> None:
+        payload = json.dumps({"error": message, "status": code}, ensure_ascii=False).encode("utf-8")
+        self.send_response(code)  # type: ignore[attr-defined]
+        self.send_header("Content-Type", "application/json; charset=utf-8")  # type: ignore[attr-defined]
+        self.send_header("Content-Length", str(len(payload)))  # type: ignore[attr-defined]
+        self.send_header("Cache-Control", "no-store")  # type: ignore[attr-defined]
+        self.end_headers()  # type: ignore[attr-defined]
+        if getattr(self, "command", "GET") != "HEAD":
+            self.wfile.write(payload)  # type: ignore[attr-defined]
+
+
 class ArtexGuard:
     """Thread-safe, bounded-memory request guard for autonomous agent defense."""
 
@@ -153,8 +202,10 @@ class ArtexGuard:
         api_rate_limit: int = 120,
         max_tracked_ips: int = 2000,
         max_blocked_ips: int = 500,
+        max_audit_logs: int = 200,
         max_sse_per_ip: int = 10,
         exempt_loopback: bool = True,
+        db_path: str | Path | None = None,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._decoy_paths = decoy_paths
@@ -165,15 +216,98 @@ class ArtexGuard:
         self._api_rate_limit = api_rate_limit
         self._max_tracked_ips = max_tracked_ips
         self._max_blocked_ips = max_blocked_ips
+        self._max_audit_logs = max_audit_logs
         self._max_sse_per_ip = max_sse_per_ip
         self._exempt_loopback = exempt_loopback
+        self._db_path = str(db_path) if db_path else None
         self._clock = clock
 
         self._lock = threading.Lock()
         self._blocked_ips: dict[str, dict[str, str]] = {}
+        self._audit_logs: list[dict[str, str]] = []
         self._probe_hits: dict[str, list[float]] = defaultdict(list)
         self._api_hits: dict[str, list[float]] = defaultdict(list)
         self._sse_counts: dict[str, int] = defaultdict(int)
+
+        if self._db_path:
+            self._init_sqlite()
+            self._load_sqlite()
+
+    def _init_sqlite(self) -> None:
+        assert self._db_path is not None
+        with sqlite3.connect(self._db_path) as conn:
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS artex_ops_state "
+                "(key TEXT PRIMARY KEY, value TEXT NOT NULL)"
+            )
+            conn.commit()
+
+    def _load_sqlite(self) -> None:
+        assert self._db_path is not None
+        with sqlite3.connect(self._db_path) as conn:
+            row = conn.execute(
+                "SELECT value FROM artex_ops_state WHERE key = 'state_v1'"
+            ).fetchone()
+        if not row:
+            return
+        try:
+            saved = json.loads(row[0])
+        except (ValueError, TypeError):
+            return
+        if not isinstance(saved, dict):
+            return
+        with self._lock:
+            for item in saved.get("blocked_ips", [])[: self._max_blocked_ips]:
+                if isinstance(item, dict) and item.get("ip"):
+                    norm = normalize_ip(str(item["ip"]))
+                    self._blocked_ips[norm] = {
+                        "ip": norm,
+                        "reason": str(item.get("reason") or "")[:120],
+                        "at": str(item.get("at") or ""),
+                    }
+            for item in saved.get("audit_logs", [])[: self._max_audit_logs]:
+                if isinstance(item, dict):
+                    self._audit_logs.append({
+                        "time": str(item.get("time") or ""),
+                        "actor": str(item.get("actor") or ""),
+                        "action": str(item.get("action") or ""),
+                        "detail": str(item.get("detail") or ""),
+                    })
+
+    def _persist_sqlite(self) -> None:
+        if not self._db_path:
+            return
+        with self._lock:
+            payload = {
+                "blocked_ips": list(self._blocked_ips.values()),
+                "audit_logs": list(self._audit_logs),
+            }
+        raw = json.dumps(payload, ensure_ascii=False)
+        with sqlite3.connect(self._db_path) as conn:
+            conn.execute(
+                "INSERT INTO artex_ops_state (key, value) VALUES ('state_v1', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (raw,),
+            )
+            conn.commit()
+
+    def _record_audit(self, actor: str, action: str, detail: str) -> None:
+        entry = {
+            "time": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "actor": actor or "artex-guard",
+            "action": action,
+            "detail": detail[:160],
+        }
+        with self._lock:
+            self._audit_logs.insert(0, entry)
+            if len(self._audit_logs) > self._max_audit_logs:
+                del self._audit_logs[self._max_audit_logs :]
+        self._persist_sqlite()
+
+    def audit_snapshot(self) -> list[dict[str, str]]:
+        """Return a lock-free audit-log snapshot safe to serialize over a socket."""
+        with self._lock:
+            return list(self._audit_logs)
 
     def _is_exempt(self, norm_ip: str) -> bool:
         return not norm_ip or (self._exempt_loopback and norm_ip in LOOPBACK_IPS)
@@ -201,9 +335,18 @@ class ArtexGuard:
         with self._lock:
             return norm in self._blocked_ips
 
-    def block_ip(self, client_ip: str, reason: str) -> bool:
+    def block_ip(
+        self,
+        client_ip: str,
+        reason: str,
+        *,
+        actor: str = "artex-guard",
+        actor_ip: str | None = None,
+    ) -> bool:
         norm = normalize_ip(client_ip)
         if self._is_exempt(norm):
+            return False
+        if actor_ip and normalize_ip(actor_ip) == norm:
             return False
         with self._lock:
             if norm not in self._blocked_ips:
@@ -215,12 +358,16 @@ class ArtexGuard:
                     "reason": reason[:120],
                     "at": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
                 }
-            return True
+        self._record_audit(actor, "block_ip", f"{norm} — {reason}")
+        return True
 
-    def unblock_ip(self, client_ip: str) -> bool:
+    def unblock_ip(self, client_ip: str, *, actor: str = "admin") -> bool:
         norm = normalize_ip(client_ip)
         with self._lock:
-            return self._blocked_ips.pop(norm, None) is not None
+            removed = self._blocked_ips.pop(norm, None) is not None
+        if removed:
+            self._record_audit(actor, "unblock_ip", norm)
+        return removed
 
     def blocked_snapshot(self) -> list[dict[str, str]]:
         """Return a lock-free snapshot safe to serialize over a slow socket."""

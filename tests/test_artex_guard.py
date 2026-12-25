@@ -4,11 +4,15 @@ import pytest
 
 from python.artex_guard import (
     ArtexGuard,
+    HardenedHTTPHandlerMixin,
     bound_search_terms,
+    build_fts5_match,
     clamp_int,
+    escape_like,
     has_traversal_probe,
     normalize_ip,
     requires_no_store,
+    sanitize_fts5_term,
     validate_content_length,
 )
 
@@ -143,3 +147,37 @@ def test_requires_no_store_on_sensitive_routes():
     assert requires_no_store("/api/admin/users")
     assert requires_no_store("/api/auth/me?x=1")
     assert not requires_no_store("/api/messages")
+
+
+def test_sqlite_persistence_survives_restart(tmp_path):
+    db_file = tmp_path / "ops.db"
+    guard1 = ArtexGuard(db_path=db_file)
+    assert guard1.block_ip("203.0.113.77", "decoy recon")
+    assert len(guard1.audit_snapshot()) == 1
+
+    # Fresh instance simulating a process restart
+    guard2 = ArtexGuard(db_path=db_file)
+    assert guard2.is_blocked("203.0.113.77")
+    assert len(guard2.audit_snapshot()) == 1
+
+    assert guard2.unblock_ip("203.0.113.77")
+    guard3 = ArtexGuard(db_path=db_file)
+    assert not guard3.is_blocked("203.0.113.77")
+
+
+def test_self_block_prevented():
+    guard = ArtexGuard()
+    assert not guard.block_ip("203.0.113.5", "oops", actor="admin", actor_ip="203.0.113.5")
+    assert not guard.is_blocked("203.0.113.5")
+
+
+def test_fts5_and_like_sanitization():
+    assert sanitize_fts5_term('alice" OR NEAR(bob)') == '"alice"" OR NEAR(bob)"'
+    assert build_fts5_match(["foo*", 'a"b', "   "]) == '"foo*" OR "a""b"'
+    assert escape_like(r"100%_test\path") == r"100\%\_test\\path"
+
+
+def test_hardened_http_handler_suppresses_banner():
+    handler = HardenedHTTPHandlerMixin()
+    assert handler.version_string() == "server"
+    assert "Python" not in handler.version_string()

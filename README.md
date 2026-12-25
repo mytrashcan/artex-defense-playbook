@@ -60,12 +60,21 @@ artex-defense-playbook/
 
 ## Quickstart
 
-### 1. Python (zero dependencies)
+### 1. Python (zero dependencies, optional SQLite persistence)
 
 ```python
-from python.artex_guard import ArtexGuard, clamp_int, bound_search_terms, validate_content_length
+from python.artex_guard import (
+    ArtexGuard,
+    HardenedHTTPHandlerMixin,
+    bound_search_terms,
+    build_fts5_match,
+    clamp_int,
+    escape_like,
+    validate_content_length,
+)
 
-guard = ArtexGuard()
+# Pass db_path to persist blocked IPs & audit logs across restarts
+guard = ArtexGuard(db_path="artex_ops.db")
 
 # Inside your HTTP handler (GET / HEAD / POST):
 decision = guard.inspect_request(client_ip=ip, raw_path=request.path, method=request.method)
@@ -78,6 +87,8 @@ guard.record_probe_hit(client_ip=ip, raw_path=request.path)
 # Bound query & body inputs to stop app-layer DoS:
 limit = clamp_int(query.get("limit"), default=50, lo=1, hi=200)
 terms = bound_search_terms(query.get("q", ""), max_terms=8, max_term_len=64)
+fts_expr = build_fts5_match(terms)
+like_pat = f"%{escape_like(terms[0])}%" if terms else ""
 length = validate_content_length(headers.get("Content-Length"), max_bytes=65536)
 ```
 

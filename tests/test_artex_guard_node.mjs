@@ -6,7 +6,9 @@ import {
   boundSearchTerms,
   clampInt,
   createArtexGuardMiddleware,
+  escapeLike,
   hasTraversalProbe,
+  sanitizeFts5Term,
   validateContentLength,
 } from '../node/artex-guard.mjs';
 
@@ -83,4 +85,28 @@ test('middleware sets Cache-Control: no-store on /api/admin/ and rejects negativ
   );
   assert.equal(res2.statusCode, 400);
   assert.match(endedBody, /Invalid Content-Length/);
+});
+
+test('Node guard caps concurrent stream slots per IP and sanitizes FTS5/LIKE', () => {
+  const guard = new ArtexGuard({ maxSsePerIp: 2 });
+  const ip = '203.0.113.99';
+  assert.equal(guard.acquireStreamSlot(ip), true);
+  assert.equal(guard.acquireStreamSlot(ip), true);
+  assert.equal(guard.acquireStreamSlot(ip), false);
+  guard.releaseStreamSlot(ip);
+  assert.equal(guard.acquireStreamSlot(ip), true);
+
+  assert.equal(sanitizeFts5Term('alice" OR *'), '"alice"" OR *"');
+  assert.equal(escapeLike('100%_test\\x'), '100\\%\\_test\\\\x');
+});
+
+test('middleware strips X-Powered-By header', () => {
+  const mw = createArtexGuardMiddleware();
+  const removed = [];
+  mw(
+    { url: '/api/ping', method: 'GET', ip: '127.0.0.1', headers: {} },
+    { removeHeader: (h) => removed.push(h), setHeader: () => {}, on: () => {} },
+    () => {},
+  );
+  assert.deepEqual(removed, ['X-Powered-By']);
 });

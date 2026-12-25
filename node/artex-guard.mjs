@@ -77,6 +77,21 @@ export function boundSearchTerms(rawQuery, { separator = ',', maxTerms = 8, maxT
   return out;
 }
 
+export function sanitizeFts5Term(term) {
+  const cleaned = String(term || '')
+    .trim()
+    .replace(/"/g, '""')
+    .replace(/[\x00-\x1f\x7f]/g, '');
+  return cleaned ? `"${cleaned}"` : '';
+}
+
+export function escapeLike(term, escapeChar = '\\') {
+  return String(term || '')
+    .replaceAll(escapeChar, escapeChar + escapeChar)
+    .replaceAll('%', `${escapeChar}%`)
+    .replaceAll('_', `${escapeChar}_`);
+}
+
 export function validateContentLength(rawHeader, maxBytes = 65536) {
   if (rawHeader === undefined || rawHeader === null || rawHeader === '') return 0;
   const n = Number(rawHeader);
@@ -99,12 +114,31 @@ export class ArtexGuard {
     this.apiRateLimit = options.apiRateLimit ?? 120;
     this.maxTrackedIps = options.maxTrackedIps ?? 2000;
     this.maxBlockedIps = options.maxBlockedIps ?? 500;
+    this.maxSsePerIp = options.maxSsePerIp ?? 10;
     this.exemptLoopback = options.exemptLoopback ?? true;
     this.now = options.now || (() => Date.now());
 
     this._blockedIps = new Map();
     this._probeHits = new Map();
     this._apiHits = new Map();
+    this._sseCounts = new Map();
+  }
+
+  acquireStreamSlot(clientIp) {
+    const norm = normalizeIp(clientIp);
+    if (!norm) return true;
+    const cur = this._sseCounts.get(norm) || 0;
+    if (cur >= this.maxSsePerIp) return false;
+    this._sseCounts.set(norm, cur + 1);
+    return true;
+  }
+
+  releaseStreamSlot(clientIp) {
+    const norm = normalizeIp(clientIp);
+    if (!norm) return;
+    const cur = this._sseCounts.get(norm) || 0;
+    if (cur <= 1) this._sseCounts.delete(norm);
+    else this._sseCounts.set(norm, cur - 1);
   }
 
   _isExempt(normIp) {
@@ -224,6 +258,9 @@ export function createArtexGuardMiddleware(options = {}) {
   const maxBodyBytes = options.maxBodyBytes ?? 65536;
 
   return function artexGuardMiddleware(req, res, next) {
+    // Suppress framework banner header (pair with app.disable('x-powered-by') in Express).
+    res.removeHeader?.('X-Powered-By');
+
     const rawPath = req.originalUrl || req.url || '/';
     const clientIp = req.ip || req.socket?.remoteAddress || '';
 
