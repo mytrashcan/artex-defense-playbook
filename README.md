@@ -55,7 +55,8 @@ artex-defense-playbook/
 │   └── cloudflare-waf-rules.md   # Ready-to-paste Cloudflare WAF expressions (Rules 1–7 + Cf-Mitigated note)
 ├── docs/
 │   ├── assets/
-│   │   └── live-detection-2026-12-26.png
+│   │   ├── live-detection-2026-12-26.png
+│   │   └── live-detection-2026-12-26-secret-sweep.png
 │   ├── ARTEX_CODEBASE_ANALYSIS.md # Deep source analysis of BaaRai/ARTEX, haveibeenartexed & turingpot
 │   ├── FIELD_OBSERVATIONS.md      # Real-world live detection logs & operational takeaways
 │   ├── THREAT_MODEL.md            # Autonomous agent attack loop & defensive invariants
@@ -162,13 +163,22 @@ node --test tests/test_artex_guard_node.mjs
 
 ## Live Field Observations
 
+### 2026-12-26 (00:55 KST) — Automated PHP/WordPress Recon Sweep
+
 ![Live artex-guard detection log (2026-12-26)](docs/assets/live-detection-2026-12-26.png)
 
-- **`2026-12-26 00:55:43` (`ARTEX 스캔 차단`)**: `/worksec.php` (not in `DEFAULT_DECOY_PATHS` or `DEFAULT_DECOY_PREFIXES`) triggered the sliding-window 404/probe burst auto-block (`record_probe_hit`).
-- **`2026-12-26 00:55:46` (`ARTEX 정찰 탐지`, `+3s`)**: `/wp-admin.php` matched the `"/wp-admin"` decoy prefix rule (`DEFAULT_DECOY_PREFIXES`).
-- **`2026-12-26 00:55:49` (`ARTEX 정찰 탐지`, `+6s`)**: `/wp-login.php` matched the exact decoy path rule (`DEFAULT_DECOY_PATHS`).
+- **`00:55:43` (`ARTEX 스캔 차단`)**: `/worksec.php` (not in `DEFAULT_DECOY_PATHS` or `DEFAULT_DECOY_PREFIXES`) triggered the sliding-window 404/probe burst auto-block (`record_probe_hit`).
+- **`00:55:46` (`ARTEX 정찰 탐지`, `+3s`)**: `/wp-admin.php` matched the `"/wp-admin"` decoy prefix rule (`DEFAULT_DECOY_PREFIXES`).
+- **`00:55:49` (`ARTEX 정찰 탐지`, `+6s`)**: `/wp-login.php` matched the exact decoy path rule (`DEFAULT_DECOY_PATHS`).
 
-This is typical automated PHP/WordPress scanner traffic rather than confirmed `BaaRai/ARTEX` attribution, validating defense-in-depth between behavioral 404-burst blocking and decoy path/prefix traps in live traffic. See [docs/FIELD_OBSERVATIONS.md](docs/FIELD_OBSERVATIONS.md) for the full breakdown.
+### 2026-12-26 (07:44–08:03 KST) — Two-Wave Secret & CVE Recon Sweep (19 Decoy Hits)
+
+![Live artex-guard secret & CVE recon detection log (2026-12-26)](docs/assets/live-detection-2026-12-26-secret-sweep.png)
+
+- **Wave 1 (`07:44:17`, 3 hits from `93.123.109.166`)**: WordPress plugin `readme.txt` probes (`litespeed-cache`, `backwpup`, `elementskit-lite`) matched `DEFAULT_DECOY_PREFIXES` (`"/wp-content/"`).
+- **Wave 2 (`08:03:24–08:03:27`, 16 hits after a 19-min pause)**: Hit 7 exact secret/config decoys (`/actuator/env`, `/.env`, `/config.json`, `/.git/config`, `/phpinfo.php`, `/backup.sql`, `/.aws/credentials`) plus 9 prefix variants (`.env.{local,production,bak,old,prod}`, `/.git/config.bak`, `/wp-content/debug.log`, and both `GreenShift`/`greenshift` backup JSON paths).
+
+Both captures reflect typical automated internet scanner traffic rather than confirmed `BaaRai/ARTEX` attribution, validating defense-in-depth between behavioral 404-burst blocking and case-insensitive decoy path/prefix traps in live traffic. See [docs/FIELD_OBSERVATIONS.md](docs/FIELD_OBSERVATIONS.md) for full timelines and operational takeaways.
 
 ---
 
